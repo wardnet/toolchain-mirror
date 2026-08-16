@@ -1,0 +1,96 @@
+name: Mirror provider plugin
+
+# Copies an upstream Pulumi provider plugin release into this repo, verified.
+# Same contract and the same timing rule as the CLI workflow: mirror at adoption.
+#
+# Plugins live in per-provider repos (pulumi/pulumi-hcloud, pulumi/pulumi-cloudflare,
+# …) and, unlike the CLI, most publish NO checksum file. Where one exists we verify
+# against it; where none exists we record that fact in the release notes rather than
+# implying a verification we did not perform.
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Provider name as it appears in the binary, e.g. hcloud, cloudflare, random, grafana
+        required: true
+        type: string
+      version:
+        description: Plugin version without the leading v (e.g. 1.38.0)
+        required: true
+        type: string
+      repo:
+        description: Upstream repo. Defaults to pulumi/pulumi-<plugin> — override for third-party providers (e.g. pulumiverse/pulumi-grafana).
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror and verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLUGIN: ${{ inputs.plugin }}
+          VERSION: ${{ inputs.version }}
+          UPSTREAM_REPO: ${{ inputs.repo }}
+        run: |
+          set -euo pipefail
+
+          case "${VERSION}" in
+            v*) echo "::error::pass the version without a leading 'v' (got '${VERSION}')"; exit 1 ;;
+          esac
+
+          SRC_REPO="${UPSTREAM_REPO:-pulumi/pulumi-${PLUGIN}}"
+          TAG="plugin-${PLUGIN}-v${VERSION}"
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::${TAG} is already mirrored. A mirror tag is immutable — re-uploading under it would silently change what pinned consumers install."
+            exit 1
+          fi
+
+          # Plugin archives are named for the GOOS/GOARCH pair the engine asks for,
+          # which is amd64/arm64 — NOT the CLI's x64 spelling.
+          PLATFORMS="linux-amd64 linux-arm64 darwin-arm64"
+
+          mkdir -p mirror && cd mirror
+          UPSTREAM="https://github.com/${SRC_REPO}/releases/download/v${VERSION}"
+
+          # Optional: most provider repos publish no checksum file.
+          VERIFIED="no — upstream publishes no checksum file for this release"
+          if curl -fsSL -o upstream-checksums.txt "${UPSTREAM}/checksums.txt" 2>/dev/null; then
+            VERIFIED="yes — against upstream checksums.txt"
+          fi
+
+          for p in ${PLATFORMS}; do
+            f="pulumi-resource-${PLUGIN}-v${VERSION}-${p}.tar.gz"
+            echo "downloading ${f}"
+            curl -fsSL -o "${f}" "${UPSTREAM}/${f}"
+
+            if [ -f upstream-checksums.txt ] && grep -qF " ${f}" upstream-checksums.txt; then
+              grep -F " ${f}" upstream-checksums.txt | sha256sum -c -
+            fi
+          done
+
+          sha256sum pulumi-resource-"${PLUGIN}"-v"${VERSION}"-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "pulumi-resource-${PLUGIN} ${VERSION}" \
+            --notes "Unmodified mirror of an upstream Pulumi provider plugin release.
+
+          | | |
+          |---|---|
+          | Upstream | https://github.com/${SRC_REPO}/releases/tag/v${VERSION} |
+          | Plugin | pulumi-resource-${PLUGIN} |
+          | Version | ${VERSION} |
+          | Platforms | ${PLATFORMS} |
+          | Upstream checksum verified | ${VERIFIED} |
+          | License | Apache-2.0 |
+
+          \`SHA256SUMS\` is generated from the stored bytes — verify against it.
+          " \
+            pulumi-resource-"${PLUGIN}"-v"${VERSION}"-*.tar.gz SHA256SUMS

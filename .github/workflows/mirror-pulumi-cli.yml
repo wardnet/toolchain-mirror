@@ -1,0 +1,88 @@
+name: Mirror Pulumi CLI
+
+# Copies an upstream Pulumi CLI release into this repo, verified. Run it at the
+# moment a version is ADOPTED: if upstream removes a release before we have
+# mirrored it, there is nothing left to copy.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Pulumi CLI version to mirror, without the leading v (e.g. 3.253.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write # creates the mirror release
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror and verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          # Reject a leading v up front rather than producing a release tagged
+          # pulumi-vv3.253.0 that looks right at a glance.
+          case "${VERSION}" in
+            v*) echo "::error::pass the version without a leading 'v' (got '${VERSION}')"; exit 1 ;;
+          esac
+
+          TAG="pulumi-v${VERSION}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::${TAG} is already mirrored. A mirror tag is immutable — it names an exact upstream artifact, so re-uploading different bytes under it would silently change what every pinned consumer installs."
+            exit 1
+          fi
+
+          # Only the platforms we actually run. Windows and darwin-x64 are
+          # deliberately omitted — mirroring them is bytes we never install.
+          PLATFORMS="linux-x64 linux-arm64 darwin-arm64"
+
+          mkdir -p mirror && cd mirror
+
+          # Upstream's own checksum file is the verification input. Fetching the
+          # tarball and trusting whatever arrives would make this a copy, not a
+          # verified copy.
+          UPSTREAM="https://github.com/pulumi/pulumi/releases/download/v${VERSION}"
+          curl -fsSL -o upstream-checksums.txt "${UPSTREAM}/pulumi-${VERSION}-checksums.txt"
+
+          for p in ${PLATFORMS}; do
+            f="pulumi-v${VERSION}-${p}.tar.gz"
+            echo "downloading ${f}"
+            curl -fsSL -o "${f}" "${UPSTREAM}/${f}"
+
+            # Verify against upstream's published digest for this exact file. grep
+            # the filename out of their combined checksum file, since it also
+            # covers artifacts we do not mirror.
+            if ! grep -F " ${f}" upstream-checksums.txt | sha256sum -c -; then
+              echo "::error::${f} failed verification against upstream's published checksum"
+              exit 1
+            fi
+          done
+
+          # Our own SHA256SUMS over what we actually stored — this is what
+          # consumers verify against, so it must be generated from the bytes we
+          # are about to upload, not copied from upstream.
+          sha256sum pulumi-v"${VERSION}"-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Pulumi CLI ${VERSION}" \
+            --notes "Unmodified mirror of the upstream Pulumi CLI release.
+
+          | | |
+          |---|---|
+          | Upstream | https://github.com/pulumi/pulumi/releases/tag/v${VERSION} |
+          | Version | ${VERSION} |
+          | Platforms | ${PLATFORMS} |
+          | License | Apache-2.0 (Pulumi Corporation) |
+
+          Every artifact was verified against upstream's published
+          \`pulumi-${VERSION}-checksums.txt\` before upload. \`SHA256SUMS\` is
+          generated from the stored bytes — verify against it.
+          " \
+            pulumi-v"${VERSION}"-*.tar.gz SHA256SUMS
