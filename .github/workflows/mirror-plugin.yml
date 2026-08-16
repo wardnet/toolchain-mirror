@@ -58,10 +58,16 @@ jobs:
           mkdir -p mirror && cd mirror
           UPSTREAM="https://github.com/${SRC_REPO}/releases/download/v${VERSION}"
 
-          # Optional: most provider repos publish no checksum file.
-          VERIFIED="no — upstream publishes no checksum file for this release"
-          if curl -fsSL -o upstream-checksums.txt "${UPSTREAM}/checksums.txt" 2>/dev/null; then
-            VERIFIED="yes — against upstream checksums.txt"
+          # Provider repos name their checksum file after the REPO, not "checksums.txt"
+          # (e.g. pulumi-hcloud_1.38.0_checksums.txt). Getting this wrong does not fail
+          # loudly — it just silently skips verification — so the name is derived from
+          # the repo rather than guessed, and a miss is recorded in the release notes.
+          CHECKSUMS="${SRC_REPO##*/}_${VERSION}_checksums.txt"
+          VERIFIED="no — no checksum file found upstream at ${CHECKSUMS}"
+          if curl -fsSL -o upstream-checksums.txt "${UPSTREAM}/${CHECKSUMS}"; then
+            VERIFIED="yes — against upstream ${CHECKSUMS}"
+          else
+            rm -f upstream-checksums.txt
           fi
 
           for p in ${PLATFORMS}; do
@@ -69,7 +75,15 @@ jobs:
             echo "downloading ${f}"
             curl -fsSL -o "${f}" "${UPSTREAM}/${f}"
 
-            if [ -f upstream-checksums.txt ] && grep -qF " ${f}" upstream-checksums.txt; then
+            # If upstream published checksums, EVERY file we mirror must appear in
+            # them. A file missing from an existing checksum file is a hard failure,
+            # not a quiet skip — otherwise one unlisted artifact rides along unverified
+            # inside a release whose notes claim verification.
+            if [ -f upstream-checksums.txt ]; then
+              if ! grep -qF " ${f}" upstream-checksums.txt; then
+                echo "::error::${f} is absent from upstream ${CHECKSUMS} — refusing to mirror it unverified"
+                exit 1
+              fi
               grep -F " ${f}" upstream-checksums.txt | sha256sum -c -
             fi
           done
